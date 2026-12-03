@@ -108,12 +108,19 @@ def summarize_mdf(rows):
     """Identify deleted ids using only information inside the file. No ground truth is used."""
     live_base = {r['id'] for r in rows if r['kind'] == 'vec' and r['cls'] == 'live'}
     live_edge = {r['id'] for r in rows if r['kind'] == 'edge' and r['cls'] == 'live'}
-    resid = [r for r in rows if r['kind'] == 'edge' and r['cls'] in ('old-slot', 'free')]
+    # v0.2 (post hoc, 2026-11-13; not validated on new data): every neighbor must be a node. A row containing an id larger than
+    # the largest node id seen in the file is treated as partially overwritten: flagged and excluded from the decision
+    bound = max([r['id'] for r in rows if r['kind'] == 'vec' or (r['kind'] == 'edge' and r['cls'] != 'free')], default=0)
+    for r in rows:
+        if r['kind'] == 'edge' and (r['id'] > bound or any(v > bound for c in r['cols'] for v in c)):
+            r['suspect'] = True
+    resid = [r for r in rows if r['kind'] == 'edge' and r['cls'] in ('old-slot', 'free') and not r.get('suspect')]
     src = {r['id'] for r in resid}
     mention = {v for r in resid for c in r['cols'] for v in c}
     resid_vec = {r['id'] for r in rows if r['kind'] == 'vec' and r['cls'] != 'live'}
     return {
         'live_base_rows': len(live_base), 'live_edge_rows': len(live_edge),
+        'node_id_bound': bound, 'suspect_edge_rows': sum(1 for r in rows if r.get('suspect')),
         'residual_edge_rows': len(resid), 'residual_edge_src_ids': len(src),
         'deleted_by_src': sorted(src - live_base),            # method 1: src_id of residual edge rows, absent from the base table
         'deleted_by_mention': sorted((src | mention) - live_base),  # method 2: src_id or neighbor in residual edge rows, absent from the base table
