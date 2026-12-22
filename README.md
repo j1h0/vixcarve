@@ -7,7 +7,7 @@ It is the proof-of-concept tool of the paper *Forensic residue of deleted rows i
 ## Usage
 
 ```
-python3 vixcarve.py mdf <data file copy> -o <result.json>
+python3 vixcarve.py mdf <data file copy> -o <result.json> [--no-restore-first-byte]
 python3 vixcarve.py ldf <log file copy>  -o <result.json>
 ```
 
@@ -19,7 +19,20 @@ Copy the files to local disk before running; reading over a network share is slo
 ## Versions
 
 - `v0.1.0` (tag): the version evaluated in the paper.
-- `main`: adds a post hoc heuristic (v0.2) that excludes edge rows containing ids larger than the largest node id seen in the file. It has not been validated on new data.
+- `v0.3.0`: adds first byte restoration (below). Use `--no-restore-first-byte` to reproduce v0.2 results. The result file records the setting (`tool`, `config.restore_first_byte`).
+- v0.2 (inside `v0.3.0` with the option off): adds a post hoc heuristic that excludes edge rows containing ids larger than the largest node id seen in the file. It has not been validated on new data.
+
+## First byte restoration (v0.3.0, mdf)
+
+In the 50% deletion conditions of the paper, some old edge pages differed from their pre-deletion state in one byte: page offset 96 (first byte of the first edge row) had changed from 0x30 to 0x00, so the signature search missed the first row of the page. vixcarve restores that byte in memory (the file copy is never written) when all of these hold:
+
+- page type 20, slot count 0, and page offset 96 is 0x00 followed by `00 08 00`;
+- the page object number and index id equal those of a page on which a live edge row was found;
+- with the byte set to 0x30, the row parses as a complete edge row (`parse_row`).
+
+Restored rows carry `"restored_first_byte": true` (class `free`, since no slot references them); the summary has `restored_first_byte_rows`. Rows of other pages are unchanged, so results with the option off equal v0.2.
+
+Limitations: the rule is derived from observations on one product version and one table layout after the experiments (post hoc). The cause of the byte change and the meaning of page type 20 are not confirmed from documentation. The null bitmap of the restored row is not checked (it varies between old rows in the observed files), so a restored row is a lead, as every row. Pages of other shapes are not restored. Unit tests: `python3 -m unittest discover -s tests`.
 
 ## Scope and limitations
 

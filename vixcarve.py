@@ -14,6 +14,7 @@ mdf: for each page (8,192 bytes), read the header and the PFS allocation status,
     ghost    : row referenced by a slot but marked as a ghost record
     old-slot : row referenced by a slot on a deallocated page (the old page remains intact)
     free     : row found at a location no slot references (inter-row free space or page tail)
+Optional first byte restoration (v0.3, on by default, --no-restore-first-byte to disable): see README.
 ldf: walk the log blocks, restore the first byte of each 512-byte sector to its original value, then find edge row records and transaction begin/end records.
 """
 import argparse, collections, datetime, json, mmap, struct, sys
@@ -22,6 +23,8 @@ PG = 8192
 PFS_SPAN = 8088
 MAXNB = 512          # upper bound on neighbors per row (observed: 48)
 SIGS = (b'\x30\x00\x08\x00', b'\x3c\x00\x08\x00')
+VERSION = '0.3.0'
+FIRST_ROW_OFF = 96   # page offset of the first row (right after the 96-byte page header)
 
 
 # ---------- mdf ----------
@@ -61,13 +64,27 @@ def lsn_of(b, o):
     return '%08x:%08x:%04x' % (v, blk, s)
 
 
-def scan_mdf(path):
+def first_byte_candidate(b):
+    """Page shape of the one-byte change observed in the paper (post hoc): page type 20, slot count 0, and offset 96 holds 0x00
+    where the rest of an edge row header (00 08 00) follows. Whether the page object is an edge page is checked by the caller."""
+    return b[1] == 20 and struct.unpack_from('<H', b, 22)[0] == 0 and b[FIRST_ROW_OFF] == 0 and b[FIRST_ROW_OFF + 1:FIRST_ROW_OFF + 4] == SIGS[0][1:]
+
+
+def restore_first_byte(b):
+    """Return (row, rec fields) for the edge row at offset 96 if setting the byte to 0x30 yields a complete edge row, else None. Memory only."""
+    r = parse_row(b[:FIRST_ROW_OFF] + b'\x30' + b[FIRST_ROW_OFF + 1:], FIRST_ROW_OFF, PG)
+    return r if r and r[0] == 'edge' else None
+
+
+def scan_mdf(path, restore=True):
     fh = open(path, 'rb')
     mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
     npg = mm.size() // PG
-    rows, pages = [], {}
+    rows, pages, cands = [], {}, []
     for pg in range(npg):
         b = mm[pg * PG:(pg + 1) * PG]
+        if restore and first_byte_candidate(b):
+            cands.append(pg)
         if not any(b.find(s) >= 0 for s in SIGS):
             continue
         pfs_pg = 1 if pg < PFS_SPAN else (pg // PFS_SPAN) * PFS_SPAN
@@ -101,6 +118,23 @@ def scan_mdf(path):
         if found:
             pages[pg] = {'type': ptype, 'objid': objid, 'index_id': struct.unpack_from('<H', b, 6)[0], 'allocated': alloc,
                          'slots': nslot, 'lsn': lsn_of(b, 32)}
+    # first byte restoration (v0.3): only on pages of the observed shape whose object number is that of a page holding an edge row
+    # found by the signature search; the restored row must parse as a complete edge row. The file copy is never modified.
+    edge_objs = {(pages[r['page']]['objid'], pages[r['page']]['index_id']) for r in rows if r['kind'] == 'edge' and r['cls'] == 'live'}
+    for pg in cands:
+        b = mm[pg * PG:(pg + 1) * PG]
+        if (struct.unpack_from('<I', b, 24)[0], struct.unpack_from('<H', b, 6)[0]) not in edge_objs:
+            continue
+        r = restore_first_byte(b)
+        if not r:
+            continue
+        pfs_pg = 1 if pg < PFS_SPAN else (pg // PFS_SPAN) * PFS_SPAN
+        alloc = bool(mm[pfs_pg * PG + 100 + pg % PFS_SPAN] & 0x40) if pfs_pg < npg else None
+        rows.append({'kind': 'edge', 'id': r[1], 'page': pg, 'off': FIRST_ROW_OFF, 'len': r[2], 'cls': 'free',
+                     'cols': [list(c) for c in r[3]], 'restored_first_byte': True})
+        if pg not in pages:
+            pages[pg] = {'type': b[1], 'objid': struct.unpack_from('<I', b, 24)[0], 'index_id': struct.unpack_from('<H', b, 6)[0],
+                         'allocated': alloc, 'slots': 0, 'lsn': lsn_of(b, 32)}
     return npg, rows, pages
 
 
@@ -120,7 +154,7 @@ def summarize_mdf(rows):
     resid_vec = {r['id'] for r in rows if r['kind'] == 'vec' and r['cls'] != 'live'}
     return {
         'live_base_rows': len(live_base), 'live_edge_rows': len(live_edge),
-        'node_id_bound': bound, 'suspect_edge_rows': sum(1 for r in rows if r.get('suspect')),
+        'restored_first_byte_rows': sum(1 for r in rows if r.get('restored_first_byte')), 'node_id_bound': bound, 'suspect_edge_rows': sum(1 for r in rows if r.get('suspect')),
         'residual_edge_rows': len(resid), 'residual_edge_src_ids': len(src),
         'deleted_by_src': sorted(src - live_base),            # method 1: src_id of residual edge rows, absent from the base table
         'deleted_by_mention': sorted((src | mention) - live_base),  # method 2: src_id or neighbor in residual edge rows, absent from the base table
@@ -294,12 +328,14 @@ def main():
     ap.add_argument('kind', choices=('mdf', 'ldf'))
     ap.add_argument('file')
     ap.add_argument('-o', '--out', required=True)
+    ap.add_argument('--no-restore-first-byte', action='store_true', help='mdf: skip the first byte restoration (v0.2 behavior)')
+    ap.add_argument('--version', action='version', version='vixcarve ' + VERSION)
     a = ap.parse_args()
     if a.kind == 'mdf':
-        npg, rows, pages = scan_mdf(a.file)
-        res = {'file': a.file.split('/')[-1], 'pages_in_file': npg, 'summary': summarize_mdf(rows), 'pages': pages, 'rows': rows}
+        npg, rows, pages = scan_mdf(a.file, restore=not a.no_restore_first_byte)
+        res = {'tool': 'vixcarve ' + VERSION, 'config': {'restore_first_byte': not a.no_restore_first_byte}, 'file': a.file.split('/')[-1], 'pages_in_file': npg, 'summary': summarize_mdf(rows), 'pages': pages, 'rows': rows}
         s = res['summary']
-        print('mdf', res['file'], '| pages', npg, '| live base', s['live_base_rows'], '| live edge', s['live_edge_rows'], '| residual edge rows', s['residual_edge_rows'],
+        print('mdf', res['file'], '| pages', npg, '| live base', s['live_base_rows'], '| live edge', s['live_edge_rows'], '| restored first-byte rows', s['restored_first_byte_rows'], '| residual edge rows', s['residual_edge_rows'],
               '| deleted by src', len(s['deleted_by_src']), '| by mention', len(s['deleted_by_mention']), '| by vector', len(s['deleted_by_vector']))
     else:
         res = scan_ldf(a.file)
