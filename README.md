@@ -2,7 +2,7 @@
 
 vixcarve reads residue of deleted rows in SQL Server 2025 vector indexes (DiskANN) and their base tables from copies of the data file (mdf) and the log file (ldf). It does not connect to a server, uses only the Python standard library, and opens files read-only.
 
-It is the proof-of-concept tool of the paper *Forensic residue of deleted rows in SQL Server 2025 vector indexes* (submitted).
+It is the proof-of-concept tool of the paper *Forensic Residue of Deleted Rows in the DiskANN Vector Index of SQL Server 2025* (submitted).
 
 ## Usage
 
@@ -18,9 +18,9 @@ Copy the files to local disk before running; reading over a network share is slo
 
 ## Versions
 
-- `v0.1.0` (tag): the version evaluated in the paper.
-- `v0.3.0`: adds first byte restoration (below). Use `--no-restore-first-byte` to reproduce v0.2 results. The result file records the setting (`tool`, `config.restore_first_byte`).
-- v0.2 (inside `v0.3.0` with the option off): adds a post hoc heuristic that excludes edge rows containing ids larger than the largest node id seen in the file. It has not been validated on new data.
+- `v0.1.0` (tag): the first release, before the preregistered experiments.
+- `v0.3.0` (tag): the version evaluated in the preregistered experiments of the paper. It adds first byte restoration (below). Use `--no-restore-first-byte` to reproduce v0.2 results. The result file records the setting (`tool`, `config.restore_first_byte`).
+- v0.2 (inside `v0.3.0` with the option off): adds a post hoc heuristic that excludes edge rows containing ids larger than the largest node id seen in the file. It was then tested on new data in the preregistered experiments of the paper.
 
 ## First byte restoration (v0.3.0, mdf)
 
